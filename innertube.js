@@ -6,7 +6,8 @@ const { net } = require('electron');
 
 const BASE = 'https://www.youtube.com/youtubei/v1';
 const FALLBACK_CLIENT_VERSION = '2.20251030.01.00';
-const VIDEOS_ONLY_FILTER = 'EgIQAQ=='; // search "params" value for Type: Video
+// Search "params" values for the Type filter.
+const SEARCH_FILTERS = { video: 'EgIQAQ==', playlist: 'EgIQAw==' };
 
 let clientVersion = null;
 let visitorData = null;
@@ -85,8 +86,61 @@ function parseVideoRenderer(v) {
   };
 }
 
-function parseSearch(data) {
-  const videos = [];
+// Rows on a playlist page (playlistVideoRenderer) and in a mix (playlistPanelVideoRenderer).
+function parsePlaylistVideo(v) {
+  const [views, , published] = v.videoInfo?.runs || []; // "1.2M views", " • ", "2 years ago"
+  return {
+    ...parseVideoRenderer(v),
+    views: views?.text || '',
+    published: published?.text || ''
+  };
+}
+
+// YouTube is replacing the old *Renderer objects with "lockups", which describe both
+// videos and playlists. Returns null for anything that is neither.
+function parseLockup(l) {
+  const isVideo = l.contentType === 'LOCKUP_CONTENT_TYPE_VIDEO';
+  const isPlaylist = /_(PLAYLIST|PODCAST|SHOW|COURSE)$/.test(l.contentType || '');
+  if (!l.contentId || !(isVideo || isPlaylist)) return null;
+
+  const meta = l.metadata?.lockupMetadataViewModel;
+  const parts = (meta?.metadata?.contentMetadataViewModel?.metadataRows || [])
+    .flatMap((row) => row.metadataParts || [])
+    .map((part) => part.text)
+    .filter((t) => t?.content);
+  const isChannel = (t) => !!t.commandRuns?.[0]?.onTap?.innertubeCommand?.browseEndpoint;
+  const find = (re) => parts.find((t) => re.test(t.content))?.content || '';
+
+  const badges = [];
+  walk(l.contentImage, (node) => {
+    if (node.thumbnailBadgeViewModel?.text) badges.push(node.thumbnailBadgeViewModel.text);
+  });
+
+  const image = isVideo
+    ? l.contentImage?.thumbnailViewModel?.image
+    : l.contentImage?.collectionThumbnailViewModel?.primaryThumbnail?.thumbnailViewModel?.image;
+  const common = {
+    id: l.contentId,
+    title: meta?.title?.content || '',
+    channel: (parts.find(isChannel) || parts[0])?.content || '',
+    thumbnail: image?.sources?.at(-1)?.url || ''
+  };
+
+  if (isPlaylist) {
+    return { ...common, type: 'playlist', count: badges.find((b) => /\d/.test(b)) || '' };
+  }
+  return {
+    ...common,
+    thumbnail: common.thumbnail || `https://i.ytimg.com/vi/${l.contentId}/mqdefault.jpg`,
+    duration: badges.find((b) => /^[\d:]+$/.test(b)) || '',
+    views: find(/\b(views?|watching)$/i),
+    published: find(/\bago$/i),
+    live: badges.some((b) => /^live$/i.test(b))
+  };
+}
+
+function parseSearch(data, type) {
+  const items = [];
   const seen = new Set();
   let continuation = null;
 
@@ -95,27 +149,118 @@ function parseSearch(data) {
       const id = node.videoRenderer.videoId;
       if (!seen.has(id)) {
         seen.add(id);
-        videos.push(parseVideoRenderer(node.videoRenderer));
+        if (type === 'video') items.push(parseVideoRenderer(node.videoRenderer));
       }
       return false; // don't descend into the video itself
+    }
+    if (node.lockupViewModel) {
+      const item = parseLockup(node.lockupViewModel);
+      if (item && (item.type || 'video') === type && !seen.has(item.id)) {
+        seen.add(item.id);
+        items.push(item);
+      }
+      return false;
     }
     const token = node.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
     if (token) continuation = token;
   });
 
+  return { items, continuation };
+}
+
+// Find the list of videos on a playlist page (or in a continuation of one).
+// The "load more" token is only taken from that same list, because the page can hold
+// others, e.g. for recommended playlists.
+function parsePlaylistItems(data) {
+  let list = null;
+  const isVideo = (n) => n?.playlistVideoRenderer
+    || n?.lockupViewModel?.contentType === 'LOCKUP_CONTENT_TYPE_VIDEO';
+  (function find(node) {
+    if (list || !node || typeof node !== 'object') return;
+    if (Array.isArray(node) && node.some(isVideo)) {
+      list = node;
+      return;
+    }
+    Object.values(node).forEach(find);
+  })(data);
+
+  const videos = [];
+  let continuation = null;
+  for (const node of list || []) {
+    if (node.playlistVideoRenderer) {
+      const v = node.playlistVideoRenderer;
+      // Deleted and private videos stay in the list but can't be played.
+      if (v.videoId && v.isPlayable !== false) videos.push(parsePlaylistVideo(v));
+    } else if (isVideo(node)) {
+      const video = parseLockup(node.lockupViewModel);
+      if (video) videos.push(video);
+    } else if (node.continuationItemRenderer || node.continuationItemViewModel) {
+      walk(node, (n) => { continuation = n.continuationCommand?.token || continuation; });
+    }
+  }
   return { videos, continuation };
 }
 
 // --- public API -------------------------------------------------------------
 
-async function search(query) {
-  const data = await post('search', { query, params: VIDEOS_ONLY_FILTER });
-  return parseSearch(data);
+// type is 'video' or 'playlist'.
+async function search(query, type) {
+  const data = await post('search', { query, params: SEARCH_FILTERS[type] });
+  return parseSearch(data, type);
 }
 
-async function searchMore(continuation) {
+async function searchMore(continuation, type) {
   const data = await post('search', { continuation });
-  return parseSearch(data);
+  return parseSearch(data, type);
+}
+
+// First page of a playlist (up to 100 videos). Returns { id, title, videos, continuation, error }.
+async function playlist(id, videoId) {
+  // Auto-generated mixes have no page of their own; they only exist alongside a video.
+  if (/^RD(?!CLAK)/.test(id)) return mix(id, videoId);
+
+  const data = await post('browse', { browseId: `VL${id}` });
+  const { videos, continuation } = parsePlaylistItems(data);
+  let error = null;
+  if (!videos.length && !continuation) {
+    walk(data.alerts, (node) => { error = error || text(node.alertRenderer?.text); });
+    error = error || 'This playlist is empty or unavailable.';
+  }
+  return {
+    id,
+    title: data.metadata?.playlistMetadataRenderer?.title
+      || data.header?.pageHeaderRenderer?.pageTitle
+      || 'Playlist',
+    videos,
+    continuation,
+    error
+  };
+}
+
+async function mix(id, videoId) {
+  const seed = videoId || id.match(/^RD(?:MM|AMVM)?([\w-]{11})$/)?.[1];
+  const data = await post('next', { playlistId: id, ...(seed ? { videoId: seed } : {}) });
+  let panel = null;
+  walk(data, (node) => {
+    // The panel sits directly under "playlist", without a renderer name.
+    if (!panel && node.contents?.some?.((c) => c.playlistPanelVideoRenderer)) panel = node;
+    return !panel;
+  });
+  const videos = (panel?.contents || [])
+    .map((c) => c.playlistPanelVideoRenderer)
+    .filter((v) => v?.videoId && !v.unplayableText)
+    .map(parsePlaylistVideo);
+  return {
+    id,
+    title: text(panel?.titleText) || (typeof panel?.title === 'string' ? panel.title : text(panel?.title)) || 'Mix',
+    videos,
+    continuation: null,
+    error: videos.length ? null : 'This mix is unavailable.'
+  };
+}
+
+async function playlistMore(continuation) {
+  return parsePlaylistItems(await post('browse', { continuation }));
 }
 
 // Title, channel, views and description for the "now playing" panel.
@@ -141,4 +286,4 @@ async function videoDetails(videoId) {
   };
 }
 
-module.exports = { search, searchMore, videoDetails };
+module.exports = { search, searchMore, playlist, playlistMore, videoDetails };
