@@ -31,6 +31,13 @@
       color: white;
       border-radius: 4px;
     }
+    select {
+      padding: 8px;
+      border: 1px solid #3c3c3c;
+      background-color: #121212;
+      color: white;
+      border-radius: 4px;
+    }
     button {
       padding: 8px 15px;
       background-color: #cc0000;
@@ -66,6 +73,29 @@
       height: 100%;
       border: none;
     }
+    [hidden] { display: none !important; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    #queue-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 20px;
+      background-color: #1a1a1a;
+    }
+    #queue-bar button { background-color: #333; flex-shrink: 0; }
+    #queue-bar #queue-title {
+      flex: 1;
+      min-width: 0;
+      padding: 8px 0;
+      background: none;
+      text-align: left;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #queue-title:hover { text-decoration: underline; }
+    #queue-position { color: #aaa; font-size: 13px; flex-shrink: 0; }
+    #back-btn { background-color: #333; }
     #video-info {
       padding: 15px 20px;
     }
@@ -139,13 +169,23 @@
 <body>
 
   <header>
-    <input type="text" id="search-input" placeholder="Search YouTube...">
+    <input type="text" id="search-input" placeholder="Search YouTube or paste a playlist link...">
+    <select id="search-type" aria-label="Search for">
+      <option value="video">Videos</option>
+      <option value="playlist">Playlists</option>
+    </select>
     <button id="search-btn">Search</button>
   </header>
 
   <div class="main-container">
     <div id="main-pane">
       <div id="player">Pick a video from the search results</div>
+      <div id="queue-bar" hidden>
+        <button id="prev-btn">⏮ Previous</button>
+        <button id="next-btn">Next ⏭</button>
+        <button id="queue-title" title="Show this playlist"></button>
+        <span id="queue-position"></span>
+      </div>
       <section id="video-info" hidden>
         <h2 class="title"></h2>
         <p class="meta"></p>
@@ -155,9 +195,17 @@
     </div>
 
     <div id="sidebar">
-      <h3>Search Results</h3>
-      <div id="results-list"><p class="status">Search for something to see results!</p></div>
-      <button id="load-more" hidden>Load more</button>
+      <div id="results-view">
+        <h3>Search Results</h3>
+        <div id="results-list"><p class="status">Search for something to see results!</p></div>
+        <button id="load-more" hidden>Load more</button>
+      </div>
+      <div id="playlist-view" hidden>
+        <button id="back-btn">← Search results</button>
+        <h3 id="playlist-title"></h3>
+        <div id="playlist-list"></div>
+        <p id="playlist-status" class="status" hidden></p>
+      </div>
     </div>
   </div>
 

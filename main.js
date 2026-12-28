@@ -75,13 +75,21 @@ function startUiServer() {
 }
 
 function registerIpc() {
-  ipcMain.handle('yt:search', (_e, query) => {
-    if (typeof query !== 'string' || !query.trim()) return { videos: [], continuation: null };
-    return innertube.search(query.trim());
+  ipcMain.handle('yt:search', (_e, query, type) => {
+    if (typeof query !== 'string' || !query.trim()) return { items: [], continuation: null };
+    return innertube.search(query.trim(), type === 'playlist' ? 'playlist' : 'video');
   });
-  ipcMain.handle('yt:search-more', (_e, token) => {
+  ipcMain.handle('yt:search-more', (_e, token, type) => {
+    if (typeof token !== 'string' || !token) return { items: [], continuation: null };
+    return innertube.searchMore(token, type === 'playlist' ? 'playlist' : 'video');
+  });
+  ipcMain.handle('yt:playlist', (_e, id, videoId) => {
+    if (typeof id !== 'string' || !/^[\w-]{2,64}$/.test(id)) throw new Error('Bad playlist id');
+    return innertube.playlist(id, /^[\w-]{11}$/.test(videoId || '') ? videoId : null);
+  });
+  ipcMain.handle('yt:playlist-more', (_e, token) => {
     if (typeof token !== 'string' || !token) return { videos: [], continuation: null };
-    return innertube.searchMore(token);
+    return innertube.playlistMore(token);
   });
   ipcMain.handle('yt:video-details', (_e, videoId) => {
     if (typeof videoId !== 'string' || !/^[\w-]{11}$/.test(videoId)) throw new Error('Bad video id');
